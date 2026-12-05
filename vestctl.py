@@ -194,6 +194,30 @@ def has_anticheat(gd):
                 or next(gd.rglob("*BattlEye*"), None))
 
 
+def player_prefix_ready(pfx, reg_txt=None):
+    """True when the fake Player passes the SDK2 checks.
+
+    bhaptics_library's isPlayerInstalled() looks for the case-sensitive text
+    "bHapticsPlayer" in the bhaptics-app command value, and isPlayerRunning()
+    looks for a process named BhapticsPlayer.exe. The stub therefore has to be
+    drive_c/bHapticsPlayer/BhapticsPlayer.exe, not the old single-file
+    drive_c/BhapticsPlayer.exe layout.
+    """
+    stub = pfx / "drive_c" / "bHapticsPlayer" / "BhapticsPlayer.exe"
+    if not stub.is_file():
+        return False
+    if reg_txt is None:
+        reg = pfx / "user.reg"
+        if not reg.is_file():
+            return False
+        reg_txt = reg.read_text(errors="ignore")
+    m = re.search(
+        r"(?ms)^\[Software\\+Classes\\+bhaptics-app\\+shell\\+open\\+command\]"
+        r"(.*?)(?=^\[|\Z)", reg_txt)
+    return bool(m and "bHapticsPlayer" in m.group(1)
+                and "BhapticsPlayer.exe" in m.group(1))
+
+
 def diagnose(token):
     """Inspect one game's bhaptics setup.
     Returns (report_dict, [(todo_description, apply_callable_or_None)])."""
@@ -288,11 +312,19 @@ def diagnose(token):
         pass  # no prefix, nothing to prep
     elif reg.exists():
         reg_txt = reg.read_text(errors="ignore")
-        if not ("bhaptics-app" in reg_txt
-                and (pfx / "drive_c" / "BhapticsPlayer.exe").exists()):
+        if not player_prefix_ready(pfx, reg_txt):
             def _prefix():
-                subprocess.run([str(tools / "proton-sdk2-setup.sh"), appid], check=True)
-            todo.append(("prep Wine prefix (fake Player registry + stub exe)", _prefix))
+                done = subprocess.run(
+                    [str(tools / "proton-sdk2-setup.sh"), str(pfx)],
+                    capture_output=True, text=True)
+                out = (done.stdout or "").strip().splitlines()
+                err = (done.stderr or "").strip().splitlines()
+                if done.returncode:
+                    raise RuntimeError("\n".join(err or out)
+                                       or f"prefix setup exited {done.returncode}")
+                return out + err
+            todo.append(("prep/migrate Wine prefix (fake Player registry + "
+                         "bHapticsPlayer\\BhapticsPlayer.exe stub)", _prefix))
         missing_ov = [d for d in loaders if f'"{d}"="native,builtin"' not in reg_txt]
         if missing_ov:
             def _ov():

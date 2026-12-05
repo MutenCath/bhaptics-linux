@@ -226,6 +226,84 @@ class VerdictTest(unittest.TestCase):
         self.assertFalse(any("proton-wrap" in m for m in done["issues"]))
 
 
+class PrefixMigrationTest(unittest.TestCase):
+    """The SDK2 installed check wants bHapticsPlayer\\BhapticsPlayer.exe, not
+    the older single-file C:\\BhapticsPlayer.exe stub."""
+
+    def setUp(self):
+        self._orig = (vst.steam_libraries, vst.steam_running, vst.PENDING_FILE)
+        self.addCleanup(self._restore)
+        vst.PENDING_FILE = Path(tempfile.mkdtemp(prefix="bhaptics-state-")) / "pending.json"
+        vst.steam_running = lambda: False
+
+    def _restore(self):
+        (vst.steam_libraries, vst.steam_running, vst.PENDING_FILE) = self._orig
+
+    @staticmethod
+    def make_prefix(root):
+        pfx = root / "steamapps" / "compatdata" / APPID / "pfx"
+        (pfx / "drive_c" / "windows" / "system32").mkdir(parents=True)
+        (pfx / "drive_c" / "windows" / "system32" / "cmd.exe").write_bytes(b"MZ")
+        (pfx / "drive_c" / "BhapticsPlayer.exe").write_bytes(b"MZ")
+        (pfx / "user.reg").write_text(
+            "WINE REGISTRY Version 2\n"
+            "\n"
+            r"[Software\\Classes\\bhaptics-app] 1" "\n"
+            '@="bHaptics Player"\n'
+            "\n"
+            r"[Software\\Classes\\bhaptics-app\\shell\\open\\command] 1" "\n"
+            "#time=1\n"
+            r'@="\"C:\\\\BhapticsPlayer.exe\" \"%1\""' "\n"
+            "\n"
+            r"[Software\\Microsoft\\Internet Explorer\\Main] 1" "\n"
+            '"Search Page"="https://example.com"\n'
+        )
+        return pfx
+
+    def diagnose(self, root, fix=False):
+        vst.steam_libraries = lambda: [root]
+        report, todo = vst.diagnose(APPID)
+        if fix:
+            for _, action in todo:
+                if action:
+                    action()
+            report, todo = vst.diagnose(APPID)
+        return report, todo
+
+    def test_legacy_single_file_stub_is_not_ready(self):
+        root = steam_library(launch="VAR=1 /w/proton-wrap.sh %command%")
+        pfx = self.make_prefix(root)
+        self.assertFalse(vst.player_prefix_ready(pfx))
+        report, todo = self.diagnose(root)
+        self.assertTrue(any("migrate" in d for d, _ in todo))
+
+    def test_fix_migrates_to_the_bhapticsplayer_layout(self):
+        root = steam_library(launch="VAR=1 /w/proton-wrap.sh %command%")
+        pfx = self.make_prefix(root)
+        self.diagnose(root, fix=True)
+        self.assertTrue(vst.player_prefix_ready(pfx))
+        self.assertTrue(
+            (pfx / "drive_c" / "bHapticsPlayer" / "BhapticsPlayer.exe").is_file())
+        txt = (pfx / "user.reg").read_text()
+        old = r'@="\"C:\\\\BhapticsPlayer.exe\" \"%1\""'
+        new = r'@="\"C:\\bHapticsPlayer\\BhapticsPlayer.exe\" \"%1\""'
+        self.assertNotIn(old, txt)
+        self.assertIn(new, txt)
+        _, todo = self.diagnose(root)
+        self.assertFalse(any("Wine prefix" in d for d, _ in todo))
+
+    def test_setup_script_is_idempotent(self):
+        root = steam_library(launch="VAR=1 /w/proton-wrap.sh %command%")
+        pfx = self.make_prefix(root)
+        script = Path(vst.__file__).resolve().parent / "tools" / "proton-sdk2-setup.sh"
+        for _ in range(2):
+            subprocess.run([str(script), str(pfx)], check=True, capture_output=True)
+        txt = (pfx / "user.reg").read_text()
+        header = r"[Software\\Classes\\bhaptics-app\\shell\\open\\command]"
+        self.assertEqual(txt.count(header), 1)
+        self.assertTrue(vst.player_prefix_ready(pfx))
+
+
 class ImportFixTest(unittest.TestCase):
     """`doctor --fix` runs `vestctl import` — its chatter must not reach the
     doctor's stdout (that's what made the UI report 'doctor failed'), and a

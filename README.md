@@ -190,12 +190,19 @@ launch options at all. If a mod doesn't, add
 the launch option when it isn't set, and `--fix` writes it in for you. Steam
 keeps that file in memory and rewrites it on exit, so a change made while Steam
 is running is only trusted after a run with Steam closed: until then the doctor
-keeps reporting it instead of claiming the game is ready. Background: `bhaptics_library.dll`
-refuses to connect unless it believes the Windows Player is installed and
-running — the doctor fakes the registry entry and drops a stub exe
-(`vestctl proton <appid>` does just that part). Nothing here injects into
-game processes; doctor only places mod files and writes prefix registry
-keys — and it refuses to touch any game containing EasyAntiCheat/BattlEye.
+keeps reporting it instead of claiming the game is ready. Background:
+`bhaptics_library.dll` refuses to connect unless it believes the Windows
+Player is installed and running. The SDK2 checks are literal: the registry
+value for `bhaptics-app\shell\open\command` must contain the case-sensitive
+text `bHapticsPlayer`, and a process must be named `BhapticsPlayer.exe`. The
+doctor therefore mirrors the real Player's
+`C:\bHapticsPlayer\BhapticsPlayer.exe` layout, and `proton-wrap.sh` starts that
+stub *before* the game (the game checks within the first couple of seconds).
+`vestctl doctor <game> --fix` also migrates older prefixes that only had the
+single-file `C:\BhapticsPlayer.exe` stub, which SDK2 titles such as Dungeons of
+Eternity reject. Nothing here injects into game processes; doctor only places
+mod files and writes prefix registry keys — and it refuses to touch any game
+containing EasyAntiCheat/BattlEye.
 
 For Unity games with **no** bhaptics support at all:
 

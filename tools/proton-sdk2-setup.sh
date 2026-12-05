@@ -2,10 +2,16 @@
 # Prepares a Proton/Wine prefix for bHaptics SDK2 games.
 #
 # bhaptics_library.dll refuses to connect unless it thinks the Windows
-# bHaptics Player is installed (registry class bhaptics-app) and running
-# (a process named BhapticsPlayer.exe). This script fakes the registry key
-# and drops a stub exe; use proton-wrap.sh in Steam launch options to have
-# the stub running during the game.
+# bHaptics Player is installed and running. Its checks are literal:
+#
+#   isPlayerInstalled()  reads HKEY_CLASSES_ROOT\bhaptics-app\shell\open\command
+#                        and looks for the case-sensitive text "bHapticsPlayer"
+#   isPlayerRunning()    looks for a process named "BhapticsPlayer.exe"
+#
+# The real Player lives at C:\bHapticsPlayer\BhapticsPlayer.exe, so mirror that
+# layout: the directory supplies the "bHapticsPlayer" text, and the exe supplies
+# the process name. A single C:\BhapticsPlayer.exe stub passes the process check
+# but fails the installed check on SDK2 titles (Dungeons of Eternity is one).
 #
 # Usage:
 #   ./proton-sdk2-setup.sh <steam-appid | path-to-compatdata-pfx>
@@ -32,27 +38,82 @@ fi
 [ -f "$pfx/user.reg" ] || { echo "$pfx does not look like a Wine prefix (no user.reg)"; exit 1; }
 echo "prefix: $pfx"
 
-if ! grep -q 'bhaptics-app' "$pfx/user.reg"; then
-  cat >> "$pfx/user.reg" <<EOF
-
-[Software\\\\Classes\\\\bhaptics-app] $(date +%s)
-@="bHaptics Player"
-
-[Software\\\\Classes\\\\bhaptics-app\\\\shell\\\\open\\\\command] $(date +%s)
-@="\\"C:\\\\\\\\BhapticsPlayer.exe\\" \\"%1\\""
-EOF
-  echo "registry: bhaptics-app class added"
-else
-  echo "registry: bhaptics-app already present"
-fi
-
-stub="$pfx/drive_c/BhapticsPlayer.exe"
+# --- stub -----------------------------------------------------------------
+# The SDK searches the registry command string for "bHapticsPlayer", so the
+# stub has to live in a directory with that exact casing.
+player_dir="$pfx/drive_c/bHapticsPlayer"
+stub="$player_dir/BhapticsPlayer.exe"
+mkdir -p "$player_dir"
 if [ ! -f "$stub" ]; then
-  cp "$pfx/drive_c/windows/system32/cmd.exe" "$stub"
-  echo "stub: created drive_c/BhapticsPlayer.exe (cmd.exe copy)"
+  src="$pfx/drive_c/windows/system32/cmd.exe"
+  # an older prefix may only have the single-file stub we used before
+  [ -f "$src" ] || src="$pfx/drive_c/BhapticsPlayer.exe"
+  [ -f "$src" ] || { echo "no cmd.exe or old stub found in $pfx" >&2; exit 1; }
+  cp "$src" "$stub"
+  echo "stub: created drive_c/bHapticsPlayer/BhapticsPlayer.exe"
 else
-  echo "stub: already present"
+  echo "stub: already present at drive_c/bHapticsPlayer/BhapticsPlayer.exe"
 fi
+
+# --- registry -------------------------------------------------------------
+# Rewrite the command value even when the class already exists: prefixes made
+# by older versions of this script point at C:\BhapticsPlayer.exe, which the
+# SDK2 installed check rejects because the casing is wrong.
+backup="$pfx/user.reg.bhaptics-bak"
+[ -f "$backup" ] || cp "$pfx/user.reg" "$backup"
+
+if pgrep -f '[w]ineserver' >/dev/null 2>&1; then
+  echo "note: a Wine/Proton process is running; close the game so Wine does not" \
+       "overwrite this registry change when it saves" >&2
+fi
+
+python3 - "$pfx/user.reg" <<'PY'
+import re
+import sys
+import time
+
+reg = sys.argv[1]
+with open(reg, encoding="utf-8", errors="surrogateescape") as f:
+    text = f.read()
+
+# Wine must end up with:  "C:\bHapticsPlayer\BhapticsPlayer.exe" "%1"
+command = '"C:\\bHapticsPlayer\\BhapticsPlayer.exe" "%1"'
+# .reg escapes backslashes and quotes, so the file line is:
+#   @="\"C:\\bHapticsPlayer\\BhapticsPlayer.exe\" \"%1\""
+value = command.replace("\\", "\\\\").replace('"', '\\"')
+line = '@="%s"' % value
+
+class_header = r"[Software\\Classes\\bhaptics-app]"
+cmd_header = r"[Software\\Classes\\bhaptics-app\\shell\\open\\command]"
+cmd_re = re.compile(
+    r"(?ms)^\[Software\\+Classes\\+bhaptics-app\\+shell\\+open\\+command\][^\n]*\n"
+    r"(?:#[^\n]*\n)*"
+)
+
+m = cmd_re.search(text)
+if m:
+    start = m.end()
+    end = text.find("\n[", start)
+    if end < 0:
+        end = len(text)
+    block = text[start:end]
+    if re.search(r"(?m)^@=", block):
+        block = re.sub(r"(?m)^@=.*$", lambda _m: line, block, count=1)
+    else:
+        block = line + "\n" + block
+    text = text[:start] + block + text[end:]
+else:
+    now = int(time.time())
+    extra = ""
+    if not re.search(r"(?m)^\[Software\\+Classes\\+bhaptics-app\]", text):
+        extra += f"\n\n{class_header} {now}\n" '@="bHaptics Player"\n'
+    extra += f"\n\n{cmd_header} {now}\n{line}\n"
+    text = text.rstrip("\n") + extra
+
+with open(reg, "w", encoding="utf-8", errors="surrogateescape") as f:
+    f.write(text)
+print("registry: bhaptics-app command -> C:\\bHapticsPlayer\\BhapticsPlayer.exe")
+PY
 
 echo
 echo "Done. In Steam, set the game's launch options to:"
