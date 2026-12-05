@@ -222,7 +222,8 @@ Wine that class must live in **HKLM** (`system.reg`): Wine's
 `HKEY_CLASSES_ROOT` view does not see the `HKCU\Software\Classes` copy, so the
 doctor writes both hives. It also mirrors the real Player's
 `C:\bHapticsPlayer\BhapticsPlayer.exe` layout, and `proton-wrap.sh` starts that
-stub *before* the game (the game checks within the first couple of seconds).
+stub immediately after the game launches (well before the game's ~2 s check;
+starting a separate Proton stub *before* the game can deadlock on the prefix).
 `vestctl doctor <game> --fix` migrates older prefixes that only had the
 single-file `C:\BhapticsPlayer.exe` stub, which SDK2 titles such as Dungeons of
 Eternity reject. Nothing here injects into game processes; doctor only places
