@@ -1,6 +1,7 @@
 """Detection and suppression: newest-stream preference, active-client gating."""
 import asyncio
 import unittest
+from unittest import mock
 
 import player_daemon as pd
 from tests.base import FakeVest, IsolatedTestCase
@@ -87,6 +88,14 @@ class InstalledGamesTest(IsolatedTestCase):
 
     def test_parses_manifest_names(self):
         self.assertIn("elden ring nightreign", pd.installed_game_names())
+
+    def test_logs_only_when_the_game_set_changes(self):
+        pd._game_names_cache = (0.0, frozenset())
+        names = pd.installed_game_names()
+        with mock.patch.object(pd.log, "info") as info:
+            pd._game_names_cache = (0.0, frozenset(names))
+            pd.installed_game_names()
+            info.assert_not_called()
 
 
 class SuppressionTest(IsolatedTestCase):

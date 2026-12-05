@@ -831,10 +831,41 @@ DISCOVERY_PORT = 15880  # LAN discovery probe/response for tools/remote-relay.py
 # a proxied game that "looks connected" but never sends anything is the hard
 # case to debug, so note long sessions even when they carry no haptics
 MIN_PROXY_NOTE_SECS = 15
+SILENT_CLIENT_SECS = 30  # a game that connects but sends no haptics this long
 MSG_TYPE_RE = re.compile(r'"Type"\s*:\s*"([A-Za-z]+)"')
 PLAY_TYPES = ("frame", "raw", "key")  # SDK1 submits; SDK2 is SdkPlay*
+
+
+def payload_plays(payload):
+    return any(isinstance(sub, dict) and sub.get("Type") in PLAY_TYPES
+               for sub in (payload.get("Submit") or []))
+
+
 MAX_PATTERNS = 5000  # games can Register/import patterns without bound; cap
 MAX_LEARNED_APPS = 200  # per-app audio tuning memory
+
+
+def _norm_game(name):
+    return re.sub(r"[^a-z0-9]+", "", str(name or "").lower())
+
+
+def game_activity_file():
+    return STATE_DIR / "game_activity.json"
+
+
+def load_game_activity():
+    try:
+        data = json.loads(game_activity_file().read_text())
+    except (OSError, ValueError):
+        return {}
+    games = data.get("games") if isinstance(data, dict) else None
+    return games if isinstance(games, dict) else {}
+
+
+def save_game_activity(games):
+    with contextlib.suppress(OSError):
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(game_activity_file(), {"games": games}, indent=1)
 
 
 def _dict_cap(d, limit):
@@ -1433,9 +1464,9 @@ def installed_game_names():
     Matching a stream's `application.name` against this is the strongest
     "this is a game" signal available without touching the game process."""
     global _game_names_cache
-    stamp, names = _game_names_cache
+    stamp, previous = _game_names_cache
     if stamp and time.monotonic() - stamp < 300:  # cache "no Steam" too
-        return names
+        return previous
     found = set()
     for root in STEAM_ROOTS:
         libs = [str(root)]
@@ -1453,7 +1484,7 @@ def installed_game_names():
                         if m:
                             found.add(m.group(1).lower())
     _game_names_cache = (time.monotonic(), frozenset(found))
-    if found:
+    if found and found != previous:
         log.info("detected %d installed Steam game names", len(found))
     return _game_names_cache[1]
 
@@ -1762,6 +1793,53 @@ def dedupe_sdk2_cache():
         log.info("sdk2 cache: removed %d duplicate dumps", removed)
 
 
+def sdk2_workspace_label(workspace_id):
+    """Best-effort display name for an SDK2 workspace (Dungeons of Eternity…)."""
+    if not workspace_id:
+        return "SDK2: unknown"
+    for prefix in ("auth", "cloud"):
+        path = SDK2_CACHE / f"{prefix}-{workspace_id}.json"
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        msg = data.get("message", data) if isinstance(data, dict) else data
+        if isinstance(msg, dict) and msg.get("name"):
+            return str(msg["name"])
+        if isinstance(msg, dict) and isinstance(msg.get("events"), list):
+            # cloud dumps don't always carry the workspace name
+            break
+    return f"SDK2: {workspace_id}"
+
+
+class RelaySession:
+    """One game client proxied to the remote vest device."""
+
+    def __init__(self, scheme, path, label):
+        self.scheme = scheme
+        self.path = path.split("?", 1)[0]  # never persist the api_key query
+        self.label = label
+        self.started = time.monotonic()
+        self.msgs = 0
+        self.plays = 0
+        self.active = True
+        self.warned = False
+        self.recorded = False
+
+    def as_status(self):
+        secs = max(0, int(time.monotonic() - self.started))
+        return {
+            "Scheme": self.scheme.upper(),
+            "Label": self.label,
+            "Seconds": secs,
+            "Messages": self.msgs,
+            "Haptics": self.plays,
+            "Active": self.active,
+            "Silent": self.active and self.plays == 0 and secs >= SILENT_CLIENT_SECS,
+            "Warned": self.warned,
+        }
+
+
 class PlayerState:
     def __init__(self, vest):
         self.vest = vest
@@ -1818,6 +1896,31 @@ class PlayerState:
         self._finder = None
         self._config_failed = False
         self._bg_tasks = set()
+        self.relay_sessions = {}  # ws -> RelaySession (Host mode game clients)
+        self.game_activity = load_game_activity()  # proof a game drove the vest
+        self._activity_saved = {}
+
+    def note_game_haptics(self, name, appid="", source=""):
+        """Persist the fact that a game actually drove the vest (doctor proof)."""
+        name = str(name or "").strip()
+        if name.startswith("SDK2: "):
+            # the auth cache may have arrived after the proxy connected
+            name = sdk2_workspace_label(name[6:].strip())
+        if not name:
+            return
+        key = _norm_game(name)
+        now = time.time()
+        rec = self.game_activity.setdefault(key, {"name": name, "haptics": 0})
+        rec["haptics"] = int(rec.get("haptics", 0)) + 1
+        rec["last_haptics"] = now
+        if appid:
+            rec["appid"] = str(appid)
+        if source:
+            rec["source"] = source
+        _dict_cap(self.game_activity, 200)
+        if now - self._activity_saved.get(key, 0) >= 30:
+            save_game_activity(self.game_activity)
+            self._activity_saved[key] = now
 
     def add_pattern(self, name, project, save=True):
         """Register a pattern under both SDK1 (submit-by-key) and SDK2
@@ -1920,7 +2023,7 @@ class PlayerState:
             log.warning("audio source listing failed: %s", e)
         return out
 
-    def status_message(self, for_game=False):
+    def status_message(self, for_game=False, include_events=False):
         vest_on = self.vest.connected or (for_game and self.report_vest)
         full = {
                 "RegisteredKeys": list(self.registered.keys()),
@@ -1934,6 +2037,7 @@ class PlayerState:
                 "RelayHostError": self.relay_error,
                 "RelayHostDevices": self.host_remote_devices,
                 "RelayHostBattery": self.host_remote_battery,
+                "RelayHostGames": [s.as_status() for s in self.relay_sessions.values()],
                 "ReportVest": self.report_vest,
                 "Mapping": self.mapping.as_dict(),
                 "Feel": self.feel.as_dict(),
@@ -1962,12 +2066,14 @@ class PlayerState:
                 + (["VRChat (OSC)"] if self.osc_active else []),
                 "Effects": sorted(k for k in self.effects if not k.startswith("__")),
                 "Patterns": sorted(self.patterns),
-                "Sdk2Events": sorted(self.sdk2_events),
+                "Sdk2EventCount": len(self.sdk2_events),
                 "MissingKeys": sorted(self.missing_keys),
                 "Battery": self.vest.battery,
                 "Version": __version__,
                 "DaemonEnabled": not daemon_disabled(),
             }
+        if include_events:
+            full["Sdk2Events"] = sorted(self.sdk2_events)
         if for_game:
             # The Player tells a game about device/key state, nothing else.
             return json.dumps({k: full[k] for k in GAME_STATUS_KEYS if k in full})
@@ -1992,6 +2098,7 @@ class PlayerState:
         self.host_remote_devices = []
         self.host_remote_battery = None
         self._config_failed = False
+        self.relay_sessions.clear()
         self.vest.host_mode = True  # stop owning a local BLE link while hosting
         set_relay_host(True)
         # Release any local link right away: the vest allows a single BLE
@@ -2058,6 +2165,7 @@ class PlayerState:
         self._finder = None
         for ws in list(self.proxied):
             self._bg(ws.close())
+        self.relay_sessions.clear()
         if persist:
             set_relay_host(False)
 
@@ -2089,24 +2197,56 @@ class PlayerState:
             self._bg(ws.close())
         self._restart_finder()
 
+    @staticmethod
+    def _game_label_from_path(path):
+        from urllib.parse import parse_qs, urlparse
+
+        q = parse_qs(urlparse(path).query)
+        app_name = (q.get("app_name") or [""])[0]
+        app_id = (q.get("app_id") or [""])[0]
+        workspace = (q.get("workspace_id") or [""])[0]
+        if app_name:
+            return app_name, app_id
+        if workspace:
+            return sdk2_workspace_label(workspace), ""
+        return "relay client", app_id
+
     async def _proxy(self, ws, scheme, port):
+        safe_path = ws.request.path.split("?", 1)[0]
         log.info("relay host: proxying %s://%s:%d%s",
-                 scheme, self.host_remote, port, ws.request.path)
+                 scheme, self.host_remote, port, safe_path)
         uri = "%s://%s:%d%s" % (scheme, self.host_remote, port, ws.request.path)
         kwargs = {"max_size": 16 * 2**20}
         if scheme == "wss":
             kwargs["ssl"] = sdk2_client_ssl_context()
         self.proxied.add(ws)
+        label, _appid = self._game_label_from_path(ws.request.path)
+        session = RelaySession(scheme, ws.request.path, label)
+        self.relay_sessions[ws] = session
+        self._bg(self._watch_silent(session))
         started = time.monotonic()
         stats = None
         try:
             async with websockets.connect(uri, **kwargs) as up:
                 self.relay_error = ""
-                stats = await self._pump(ws, up)
+                stats = await self._pump(ws, up, session)
         finally:
+            session.active = False
+            if stats:
+                session.msgs = stats.get("msgs", 0)
+                session.plays = stats.get("plays", 0)
             self.proxied.discard(ws)
+            self.relay_sessions.pop(ws, None)
             # a game that connects and stays quiet is the hard case to debug
-            self._log_proxy_summary(scheme, time.monotonic() - started, stats)
+            self._log_proxy_summary(scheme, time.monotonic() - started, stats, session)
+
+    async def _watch_silent(self, session):
+        await asyncio.sleep(SILENT_CLIENT_SECS)
+        if session.active and session.plays == 0 and not session.warned:
+            session.warned = True
+            log.warning("relay host: %s connected for %ds but sent no haptics — "
+                        "run `vestctl doctor` and check the Player stub/launch wrapper",
+                        session.label, SILENT_CLIENT_SECS)
 
     async def proxy_sdk1(self, ws):
         await self._proxy(ws, "ws", SDK1_PORT)
@@ -2114,7 +2254,7 @@ class PlayerState:
     async def proxy_sdk2(self, ws):
         await self._proxy(ws, "wss", SDK2_PORT)
 
-    async def _pump(self, ws, up):
+    async def _pump(self, ws, up, session=None):
         stats = {"msgs": 0, "plays": 0, "types": {}}
 
         async def one(src, dst, from_remote=False):
@@ -2124,6 +2264,12 @@ class PlayerState:
                         self._note_remote_status(msg)
                     else:
                         self._count_game_message(msg, stats)
+                        if session is not None:
+                            session.msgs = stats["msgs"]
+                            session.plays = stats["plays"]
+                            if session.plays and not session.recorded:
+                                session.recorded = True
+                                self.note_game_haptics(session.label, source="relay")
                     await dst.send(msg)
             except Exception as e:
                 log.debug("relay host: proxy stream ended: %s", e)
@@ -2162,8 +2308,15 @@ class PlayerState:
             scheme.upper(), secs, stats.get("msgs", 0), stats.get("plays", 0),
             f" ({detail})" if detail else "")
 
-    def _log_proxy_summary(self, scheme, secs, stats):
+    def _log_proxy_summary(self, scheme, secs, stats, session=None):
         line = self._proxy_summary(scheme, secs, stats)
+        if (session is not None and session.plays == 0
+                and secs >= SILENT_CLIENT_SECS and not session.warned):
+            session.warned = True
+            log.warning("relay host: %s — %s; if that was gameplay, run "
+                        "`vestctl doctor` and check the Player stub/launch wrapper",
+                        session.label, line)
+            return
         (log.info if secs >= MIN_PROXY_NOTE_SECS else log.debug)(
             "relay host: %s", line)
 
@@ -2576,6 +2729,8 @@ class PlayerState:
                 timeline = [("mapped", vals[:20], vals[20:])] * ticks
                 self.active[f"sdk2:{req_id}"] = Effect("dot", timeline)
                 self.touch_game()
+                self.note_game_haptics(sdk2_workspace_label(workspace_id),
+                                       source="sdk2")
 
         elif mtype == "SdkPlay":
             name = g(inner, "EventName", "")
@@ -2598,6 +2753,7 @@ class PlayerState:
                 timeline = [("mapped", [lvl] * 20, [lvl] * 20)] * ticks
             self.active[f"sdk2:{req_id}"] = Effect(name, timeline)
             self.touch_game()
+            self.note_game_haptics(sdk2_workspace_label(workspace_id), source="sdk2")
 
         elif mtype == "SdkStopAll":
             for k in [k for k in self.active if k.startswith("sdk2:")]:
@@ -3053,6 +3209,10 @@ async def ws_handler(ws, state):
                     None, state.list_audio_sources)
                 await ws.send(json.dumps({"AudioSources": sources}))
                 continue
+            if not is_game and payload.get("WantSdk2Events"):
+                await ws.send(json.dumps(
+                    {"Sdk2Events": sorted(state.sdk2_events)}))
+                continue
             if payload.get("GetEffect"):
                 name = str(payload["GetEffect"])
                 await ws.send(json.dumps(
@@ -3093,6 +3253,9 @@ async def ws_handler(ws, state):
                 # drop the game's whole connection
                 log.exception("bad message from %s: %.200s", app_name or app_id, raw)
                 continue
+            if is_game and payload_plays(payload):
+                state.note_game_haptics(app_name or app_id or "unnamed client",
+                                        appid=app_id, source="sdk1")
             if "ImportTact" in payload:
                 await ws.send(json.dumps({"ImportNote": state.import_note}))
             await ws.send(state.status_message(for_game=is_game))
@@ -3145,20 +3308,37 @@ async def sdk2_handler(ws, state):
         log.info("sdk2 client disconnected")
 
 
+def ensure_sdk2_cert(cert=None, key=None):
+    """Create the SDK2 self-signed cert/key if missing, with a SAN."""
+    cert = Path(cert) if cert is not None else STATE_DIR / "sdk2_cert.pem"
+    key = Path(key) if key is not None else STATE_DIR / "sdk2_key.pem"
+    if cert.exists() and key.exists():
+        return False
+    cert.parent.mkdir(parents=True, exist_ok=True)
+    key.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+           "-keyout", str(key), "-out", str(cert), "-days", "3650",
+           "-subj", "/CN=127.0.0.1",
+           "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1"]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True)
+    except subprocess.CalledProcessError:
+        # old OpenSSL without -addext: still usable by the native SDK, which
+        # does not validate, but strict clients will reject CN-only certs.
+        cmd = cmd[:cmd.index("-addext")] + cmd[cmd.index("-addext") + 2:]
+        subprocess.run(cmd, check=True, capture_output=True)
+        log.warning("OpenSSL lacks -addext; generated a CN-only SDK2 cert")
+    return True
+
+
 def sdk2_ssl_context():
     """SDK2 clients require wss:// but skip certificate validation."""
     import ssl
 
     cert = STATE_DIR / "sdk2_cert.pem"
     key = STATE_DIR / "sdk2_key.pem"
-    if not (cert.exists() and key.exists()):
-        log.info("generating self-signed TLS cert for SDK2 port")
-        subprocess.run(
-            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-             "-keyout", str(key), "-out", str(cert), "-days", "3650",
-             "-subj", "/CN=127.0.0.1"],
-            check=True, capture_output=True,
-        )
+    if ensure_sdk2_cert(cert, key):
+        log.info("generated self-signed TLS cert for SDK2 port")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(cert, key)
     return ctx

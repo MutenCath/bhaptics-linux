@@ -1,0 +1,6 @@
+libbhaptics_openvr.so
+openvr_api.dll
+libopenvr_mock.so
+test_openvr_shim
+*.lib
+*.pdb

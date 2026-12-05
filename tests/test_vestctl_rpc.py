@@ -59,5 +59,50 @@ class RpcTest(unittest.TestCase):
         self._run(echo, call)
 
 
+class StatusFormatTest(unittest.TestCase):
+    def test_local_vest(self):
+        lines = vestctl.format_status({
+            "ConnectedDeviceCount": 1, "Battery": 88,
+            "AudioSource": "auto", "ActivePreset": "",
+        })
+        self.assertIn("vest: connected battery 88%", lines[0])
+        self.assertIn("audio: off  source: games-only (auto)  preset: -", lines[2])
+
+    def test_host_mode_shows_the_remote_vest_and_battery(self):
+        lines = vestctl.format_status({
+            "RelayHost": True, "RelayHostRemote": "192.168.1.130",
+            "RelayHostDevices": ["Vest"], "RelayHostBattery": 67,
+            "ConnectedDeviceCount": 0,
+        })
+        self.assertIn("vest: remote Vest battery 67% (relay 192.168.1.130)", lines[0])
+        self.assertNotIn("NOT FOUND", lines[0])
+
+    def test_host_mode_without_a_remote_vest_shows_the_error(self):
+        lines = vestctl.format_status({
+            "RelayHost": True, "RelayHostRemote": "10.0.0.5",
+            "RelayHostDevices": [], "RelayHostError": "no vest device found",
+        })
+        self.assertIn("no vest connected", lines[0])
+        self.assertIn("no vest device found", lines[0])
+
+    def test_relay_game_is_listed_and_silent_sessions_get_a_hint(self):
+        lines = vestctl.format_status({
+            "RelayHost": True, "RelayHostRemote": "192.168.1.130",
+            "RelayHostDevices": ["Vest"], "RelayHostBattery": 67,
+            "RelayHostGames": [{
+                "Label": "Dungeons of Eternity", "Seconds": 83,
+                "Messages": 1, "Haptics": 0, "Active": True,
+            }],
+        })
+        self.assertIn("Dungeons of Eternity (relay: 1 msg, 0 haptics, 83s "
+                      "— silent; run vestctl doctor)", lines[1])
+
+    def test_sdk2_event_count_is_reported_without_the_full_list(self):
+        lines = vestctl.format_status({
+            "Patterns": ["a", "b"], "Sdk2EventCount": 1075,
+        })
+        self.assertIn("patterns: 2  sdk2 events: 1075", lines[-1])
+
+
 if __name__ == "__main__":
     unittest.main()

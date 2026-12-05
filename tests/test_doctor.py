@@ -145,7 +145,7 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(report["kind"], "builtin")
         self.assertEqual(report["detected"], ["shipped bHaptics SDK"])
         self.assertFalse(done["ok"])
-        self.assertTrue(any("Native/Mod" in m for m in done["manual"]))
+        self.assertTrue(any("can't verify" in m for m in done["manual"]))
 
     def test_game_mod_is_still_detected(self):
         report, _ = self.diagnose(steam_library(mod=True))
@@ -302,6 +302,122 @@ class PrefixMigrationTest(unittest.TestCase):
         header = r"[Software\\Classes\\bhaptics-app\\shell\\open\\command]"
         self.assertEqual(txt.count(header), 1)
         self.assertTrue(vst.player_prefix_ready(pfx))
+
+
+class PlayerLogTest(unittest.TestCase):
+    def _log(self, text):
+        path = Path(tempfile.mkdtemp(prefix="bhaptics-log-")) / "Player.log"
+        path.write_text(text)
+        return path
+
+    def test_parses_the_startup_verdict(self):
+        info = vst.parse_player_log(self._log(
+            "[bHaptics] Startup: playerInstalled=True playerRunning=True "
+            "available=False\n[bHaptics] Initialized.\n"
+            "[bHaptics] Status: playerConnected=True devices=[Vest]\n"))
+        self.assertTrue(info["startup"]["playerInstalled"])
+        self.assertTrue(info["startup"]["playerRunning"])
+        self.assertFalse(info["startup"]["available"])
+        self.assertTrue(info["initialized"])
+        self.assertIn("playerConnected=True", info["status"])
+
+    def test_parses_a_failed_startup(self):
+        info = vst.parse_player_log(self._log(
+            "[bHaptics] Startup: playerInstalled=False playerRunning=False "
+            "available=False\n"))
+        self.assertFalse(info["startup"]["playerInstalled"])
+        self.assertFalse(info["startup"]["playerRunning"])
+        self.assertFalse(info["initialized"])
+
+    def test_missing_log_is_none(self):
+        self.assertIsNone(vst.parse_player_log(None))
+
+
+class VerificationTest(unittest.TestCase):
+    def setUp(self):
+        self._orig = (vst.steam_libraries, vst.steam_running, vst.PENDING_FILE,
+                      vst.STATE_DIR)
+        self.addCleanup(self._restore)
+        self.tmp = Path(tempfile.mkdtemp(prefix="bhaptics-verify-"))
+        vst.PENDING_FILE = self.tmp / "pending.json"
+        vst.STATE_DIR = self.tmp
+        vst.steam_running = lambda: False
+
+    def _restore(self):
+        (vst.steam_libraries, vst.steam_running, vst.PENDING_FILE,
+         vst.STATE_DIR) = self._orig
+
+    @staticmethod
+    def make_log(pfx, text):
+        log = (pfx / "drive_c" / "users" / "steamuser" / "AppData"
+               / "LocalLow" / "Othergate LLC" / "Some Game" / "Player.log")
+        log.parent.mkdir(parents=True)
+        log.write_text(text)
+        return log
+
+    def test_player_log_verifies_a_builtin_game(self):
+        root = steam_library(launch="VAR=1 /w/proton-wrap.sh %command%")
+        pfx = PrefixMigrationTest.make_prefix(root)
+        self.make_log(pfx, "[bHaptics] Startup: playerInstalled=True "
+                           "playerRunning=True available=True\n"
+                           "[bHaptics] Initialized.\n")
+        vst.steam_libraries = lambda: [root]
+        report, todo = vst.diagnose(APPID)
+        self.assertEqual(report["verified"]["source"], "player-log")
+        self.assertFalse(any("can't verify" in d for d, _ in todo))
+
+    def test_daemon_activity_verifies_without_a_log(self):
+        root = steam_library(launch="VAR=1 /w/proton-wrap.sh %command%")
+        PrefixMigrationTest.make_prefix(root)
+        vst.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        (vst.STATE_DIR / "game_activity.json").write_text(json.dumps({
+            "games": {"somegame": {
+                "name": "Some Game", "appid": APPID,
+                "last_haptics": 1700000000, "haptics": 4}}}, indent=1))
+        vst.steam_libraries = lambda: [root]
+        report, todo = vst.diagnose(APPID)
+        self.assertEqual(report["verified"]["source"], "haptics")
+        self.assertEqual(report["verified"]["haptics"], 4)
+        self.assertFalse(any("can't verify" in d for d, _ in todo))
+
+
+class WrapperVersionTest(unittest.TestCase):
+    def setUp(self):
+        self._orig = (vst.steam_libraries, vst.steam_running, vst.PENDING_FILE)
+        self.addCleanup(self._restore)
+        self.tmp = Path(tempfile.mkdtemp(prefix="bhaptics-wrap-"))
+        vst.PENDING_FILE = self.tmp / "pending.json"
+        vst.steam_running = lambda: False
+
+    def _restore(self):
+        (vst.steam_libraries, vst.steam_running, vst.PENDING_FILE) = self._orig
+
+    def test_old_and_new_wrapper_content(self):
+        old = self.tmp / "old" / "proton-wrap.sh"
+        old.parent.mkdir()
+        old.write_text("sleep 15\nproton run 'C:\\BhapticsPlayer.exe'\n")
+        new = self.tmp / "new" / "proton-wrap.sh"
+        new.parent.mkdir()
+        new.write_text("proton run 'C:\\bHapticsPlayer\\BhapticsPlayer.exe'\n")
+        self.assertFalse(vst.wrapper_ready(old))
+        self.assertTrue(vst.wrapper_ready(new))
+        self.assertIsNone(vst.wrapper_ready(self.tmp / "missing.sh"))
+
+    def test_doctor_replaces_an_old_wrapper(self):
+        old = self.tmp / "old" / "proton-wrap.sh"
+        old.parent.mkdir()
+        old.write_text("sleep 15\nproton run 'C:\\BhapticsPlayer.exe'\n")
+        root = steam_library(mod=True, launch=f"VAR=1 {old} %command%")
+        vst.steam_libraries = lambda: [root]
+        report, todo = vst.diagnose(APPID)
+        self.assertFalse(report["launch_set"])
+        self.assertTrue(any("old Player wrapper" in d for d, _ in todo))
+        for _, action in todo:
+            if action:
+                action()
+        saved = vst.steam_launch_options(APPID, [root])
+        self.assertNotIn(str(old), saved)
+        self.assertIn("tools/proton-wrap.sh", saved)
 
 
 class ImportFixTest(unittest.TestCase):

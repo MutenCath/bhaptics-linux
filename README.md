@@ -31,6 +31,22 @@ project does it.
   two games that both define `death` each get their own.
 - **VRChat OSC bridge** — `udp://127.0.0.1:9001`, official
   `bOSC/v2/VestFront|VestBack/0-19` avatar parameter convention.
+- **Host-mode status + silent-game guard** — in Remote Play *Host* mode
+  `vestctl status` now shows the remote device and battery instead of a
+  misleading `vest: NOT FOUND`, and the UI lists the games currently proxied.
+  A game that connects but sends no haptics for 30 s (live, and again when the
+  proxy closes) logs a warning with a `vestctl doctor` hint — that is the
+  "connected but silent" case that used to look like a healthy session.
+- **Doctor verification** — the daemon records the last time each game
+  actually drove the vest, and the doctor also reads the game's own
+  `Player.log`. A built-in-SDK game that has sent haptics or logged
+  `[bHaptics] Initialized` is reported as verified instead of the old
+  "shipped SDK only — can't verify" note.
+- **SDK2 cert with SAN** — new SDK2 certificates carry
+  `subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1`, so strict TLS clients
+  stop rejecting the local endpoint. `vestctl cert` shows the current cert;
+  `vestctl cert --renew` regenerates it on the next daemon start (the native
+  SDK skips validation, so old clients keep working either way).
 - **Audio-to-haptics** — multi-band DSP on any PipeWire source: bass →
   stereo rumble, 1–10 kHz onsets (sword hits, gunshots) → sharp taps on the
   upper chest. Optional **frequency spread** maps sub-bass / bass / low-mids
@@ -108,14 +124,21 @@ project does it.
   titles under Proton (their wineopenxr loads the *native* OpenXR loader,
   so native layers apply). PoC status: ABI-tested, needs real-game soak.
   See `layer/README.md`.
+- **OpenVR haptics shim (experimental)** — `layer/openvr/` is the matching
+  OpenVR `openvr_api.dll`/`libopenvr_api.so` shim. It calls through to the
+  real runtime and mirrors `IVRSystem::TriggerHapticPulse` and
+  `IVRInput::TriggerHapticVibrationAction` to the daemon via OSC, for
+  unmodded OpenVR titles (including opt-in Windows/Proton installs). It is
+  not a SteamVR driver and targets `IVRSystem_026`/`IVRInput_011`; see
+  `layer/openvr/README.md`.
 - **Gamepad rumble mirror** — for flat games: the daemon wraps your
   FF-capable gamepad in a virtual copy; rumble still reaches the pad *and*
   buzzes the belly/mid rows. No game files involved at all. Toggle in the
   UI or `vestctl pad on|off` (needs writable `/dev/uinput`; Steam setups
   usually have it).
 - **`vestctl` CLI** — `vestctl status | pulse | stop | audio | auto | game |
-  feel | pad | preset | effect | play | import | sources | doctor | proton` for
-  scripts and hotkeys. `vestctl game on` arms games-only auto, `vestctl game
+  feel | pad | preset | effect | play | import | sources | doctor | proton |
+  cert` for scripts and hotkeys. `vestctl game on` arms games-only auto, `vestctl game
   off` mutes everything — bind it in your desktop for a one-key haptics
   suspend.
 

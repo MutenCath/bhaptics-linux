@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -218,6 +219,217 @@ def player_prefix_ready(pfx, reg_txt=None):
                 and "BhapticsPlayer.exe" in m.group(1))
 
 
+def normalize_game_name(name):
+    return re.sub(r"[^a-z0-9]+", "", str(name or "").lower())
+
+
+def game_player_log(pfx):
+    """Newest Unity Player.log under a Proton prefix, if any."""
+    try:
+        logs = list((pfx / "drive_c" / "users").glob(
+            "*/AppData/LocalLow/*/*/Player.log"))
+    except OSError:
+        return None
+    best = None
+    best_mtime = -1.0
+    for log in logs:
+        try:
+            mtime = log.stat().st_mtime
+        except OSError:
+            continue
+        if mtime > best_mtime:
+            best, best_mtime = log, mtime
+    return best
+
+
+_STARTUP_RE = re.compile(
+    r"\[bHaptics\] Startup: playerInstalled=(True|False) "
+    r"playerRunning=(True|False) available=(True|False)")
+
+
+def parse_player_log(path):
+    """The game's own bHaptics verdict, parsed from Unity's Player.log."""
+    if path is None or not path.is_file():
+        return None
+    try:
+        text = path.read_text(errors="ignore")
+        mtime = path.stat().st_mtime
+    except OSError:
+        return None
+    startups = _STARTUP_RE.findall(text)
+    startup = None
+    if startups:
+        installed, running, available = startups[-1]
+        startup = {"playerInstalled": installed == "True",
+                   "playerRunning": running == "True",
+                   "available": available == "True"}
+    status = ""
+    for line in text.splitlines():
+        if "[bHaptics] Status:" in line:
+            status = line.strip()
+    return {
+        "path": str(path),
+        "mtime": mtime,
+        "startup": startup,
+        "initialized": "[bHaptics] Initialized." in text
+        or "[bHaptics] Initialized" in text,
+        "status": status,
+    }
+
+
+def game_activity_file():
+    return STATE_DIR / "game_activity.json"
+
+
+def read_game_activity():
+    """Daemon-recorded proof that a game actually drove the vest."""
+    try:
+        data = json.loads(game_activity_file().read_text())
+    except (OSError, ValueError):
+        return {}
+    games = data.get("games") if isinstance(data, dict) else None
+    return games if isinstance(games, dict) else {}
+
+
+def find_game_activity(name, appid=""):
+    games = read_game_activity()
+    key = normalize_game_name(name)
+    rec = games.get(key)
+    if isinstance(rec, dict):
+        return rec
+    for rec in games.values():
+        if not isinstance(rec, dict):
+            continue
+        if appid and str(rec.get("appid", "")) == str(appid):
+            return rec
+        if normalize_game_name(rec.get("name", "")) == key:
+            return rec
+    return None
+
+
+def _when(ts):
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ts)))
+    except (TypeError, ValueError, OSError):
+        return "unknown time"
+
+
+def wrapper_path_from_options(options):
+    if not options:
+        return ""
+    try:
+        tokens = shlex.split(options)
+    except ValueError:
+        tokens = options.split()
+    for token in tokens:
+        if token.endswith("proton-wrap.sh"):
+            return token
+    return ""
+
+
+def wrapper_ready(path):
+    """True/False for existing wrappers, None when the path cannot be read."""
+    if not path:
+        return False
+    try:
+        text = Path(path).read_text(errors="ignore")
+    except OSError:
+        return None
+    return ("bHapticsPlayer" in text
+            and r"C:\bHapticsPlayer\BhapticsPlayer.exe" in text
+            and "sleep 15" not in text)
+
+
+def replace_player_wrapper(options, old, new):
+    if not options or not old or old not in options:
+        return None
+    return options.replace(old, str(new), 1)
+
+
+def format_status(st):
+    """Human-readable `vestctl status` lines (local or Remote Play Host)."""
+    lines = []
+    relay = bool(st.get("RelayHost"))
+    devices = st.get("RelayHostDevices") or []
+    battery = st.get("RelayHostBattery")
+    remote = st.get("RelayHostRemote") or "discovering"
+    if relay:
+        if devices:
+            vest = "remote " + ", ".join(str(d) for d in devices)
+            if battery is not None:
+                vest += f" battery {battery}%"
+            vest += f" (relay {remote})"
+        else:
+            vest = f"remote — no vest connected (relay {remote})"
+            if st.get("RelayHostError"):
+                vest += f" — {st['RelayHostError']}"
+    else:
+        if st.get("ConnectedDeviceCount"):
+            vest = "connected"
+        elif st.get("VestIdle"):
+            vest = "asleep (vestctl wake, or switch the vest off and on)"
+        else:
+            vest = "NOT FOUND"
+        if st.get("Battery") is not None:
+            vest += f" battery {st['Battery']}%"
+    lines.append(f"vest: {vest}")
+
+    games = list(st.get("GameClients") or [])
+    for game in st.get("RelayHostGames") or []:
+        if not isinstance(game, dict):
+            continue
+        label = game.get("Label") or "relay client"
+        secs = int(game.get("Seconds") or 0)
+        msgs = int(game.get("Messages") or 0)
+        plays = int(game.get("Haptics") or 0)
+        detail = f"{msgs} msg, {plays} haptics"
+        if secs:
+            detail += f", {secs}s"
+        if plays == 0 and secs >= 30:
+            detail += " — silent; run vestctl doctor"
+        games.append(f"{label} (relay: {detail})")
+    lines.append(f"games: {', '.join(games) or '-'}")
+
+    audio = "on" if st.get("AudioMode") else "off"
+    if st.get("AudioSuppressed"):
+        audio += " (paused: game active)"
+    src = st.get("AudioSource", "?")
+    if src == "auto":
+        src = "games-only (auto)"
+    lines.append(f"audio: {audio}  source: {src}  preset: {st.get('ActivePreset') or '-'}")
+
+    auto = "on" if st.get("AudioAuto") else "off"
+    if st.get("AutoProfileApp"):
+        auto += f" (active: {st['AutoProfileApp']})"
+    pad = "on" if st.get("PadMirror") else "off"
+    if st.get("PadDevices"):
+        pad += f" ({', '.join(st['PadDevices'])})"
+    lines.append(f"auto-preset: {auto}  pad-mirror: {pad}")
+
+    if st.get("LearnedApps"):
+        lines.append(f"learned apps: {', '.join(st['LearnedApps'])}")
+    lines.append(f"effects: {', '.join(st.get('Effects', [])) or '-'}")
+    lines.append(f"presets: {', '.join(st.get('Presets', [])) or '-'}")
+    lines.append(f"patterns: {len(st.get('Patterns') or [])}  "
+                 f"sdk2 events: {st.get('Sdk2EventCount', 0)}")
+    return lines
+
+
+def sdk2_state_dir():
+    return Path(os.environ.get("XDG_STATE_HOME",
+                               Path.home() / ".local/state")) / "bhaptics-linux"
+
+
+def cert_text(cert):
+    if not cert.exists():
+        return "no certificate yet — the daemon generates one on start"
+    done = subprocess.run(
+        ["openssl", "x509", "-in", str(cert), "-noout",
+         "-subject", "-issuer", "-dates", "-ext", "subjectAltName"],
+        capture_output=True, text=True)
+    return (done.stdout if done.returncode == 0 else done.stderr).strip()
+
+
 def diagnose(token):
     """Inspect one game's bhaptics setup.
     Returns (report_dict, [(todo_description, apply_callable_or_None)])."""
@@ -230,6 +442,28 @@ def diagnose(token):
         tools = Path("/usr/lib/bhaptics-linux/tools")
     report = {"appid": appid, "name": name, "dir": str(gd), "notes": []}
     todo = []
+
+    player_log = parse_player_log(game_player_log(pfx))
+    activity = find_game_activity(name, appid)
+    prefix_ready = player_prefix_ready(pfx)
+    verified = None
+    if isinstance(activity, dict) and activity.get("last_haptics"):
+        verified = {"source": "haptics",
+                    "at": activity.get("last_haptics"),
+                    "haptics": activity.get("haptics", 0)}
+    elif player_log and (player_log["initialized"] or (
+            player_log["startup"]
+            and player_log["startup"]["playerInstalled"]
+            and player_log["startup"]["playerRunning"])):
+        verified = {"source": "player-log", "at": player_log["mtime"]}
+    report["verified"] = verified
+    if player_log:
+        report["player_log"] = {
+            "path": player_log["path"],
+            "mtime": player_log["mtime"],
+            "startup": player_log["startup"],
+            "initialized": player_log["initialized"],
+        }
 
     lib_dlls = list(gd.rglob("bhaptics_library.dll"))
     plugin_dlls = find_bhaptics_dlls(gd)
@@ -253,13 +487,36 @@ def diagnose(token):
         # a DLL inside the game's own assets only proves the game *ships* the
         # SDK. Some titles that do never call it (Arken Age) and need their
         # community mod instead — bHaptics lists those as "Mod" support, so
-        # never claim this is ready without a way to check it here.
-        report["notes"].append("the SDK sitting in the game's own files is not "
-                               "proof the game drives the vest; bHaptics lists "
-                               "each title as Native or Mod support (Mod games "
-                               "need their community mod)")
-        todo.append(("shipped SDK only — can't verify the game drives the "
-                     "vest; check its bHaptics Native/Mod support type", None))
+        # never claim this is ready without evidence.
+        if verified:
+            if verified["source"] == "haptics":
+                report["notes"].append(
+                    "verified working — haptics received "
+                    f"({_when(verified['at'])}, "
+                    f"{verified.get('haptics', 1)} event(s))")
+            else:
+                report["notes"].append(
+                    f"verified working — Player.log shows bHaptics initialized "
+                    f"({_when(verified['at'])})")
+        else:
+            report["notes"].append("the SDK sitting in the game's own files is not "
+                                   "proof the game drives the vest; bHaptics lists "
+                                   "each title as Native or Mod support (Mod games "
+                                   "need their community mod)")
+            todo.append(("shipped SDK only — can't verify the game drives the "
+                         "vest; run it once and re-run the doctor", None))
+        if (player_log and player_log["startup"]
+                and not (player_log["startup"]["playerInstalled"]
+                         and player_log["startup"]["playerRunning"])):
+            if prefix_ready:
+                report["notes"].append(
+                    "last Player.log still says the game saw no bHaptics Player "
+                    f"({_when(player_log['mtime'])}); relaunch after the fix and "
+                    "re-run the doctor")
+            else:
+                report["notes"].append(
+                    "last Player.log says the game saw no bHaptics Player "
+                    f"({_when(player_log['mtime'])})")
 
     report["anticheat"] = has_anticheat(gd)
     if report["anticheat"]:
@@ -361,35 +618,51 @@ def diagnose(token):
     if report["launch"]:
         # the emulated Player stub only starts if the game runs under the
         # wrapper, and that lives in Steam's own config — check what's set
-        wrapper = report["launch"].split()[0]
+        wrapper = str(report["launch"].split()[0])
         wrap = Path(wrapper).name
         configured = steam_launch_options(appid)
-        report["launch_set"] = configured is None or wrap in configured
+        configured_wrapper = wrapper_path_from_options(configured) if configured else ""
+        wrapper_state = wrapper_ready(configured_wrapper) if configured_wrapper else None
+        report["launch_wrapper"] = configured_wrapper
+        report["launch_set"] = (
+            configured is None
+            or (bool(configured_wrapper) and wrapper_state is not False)
+            or (not configured_wrapper and wrap in configured))
         report["launch_pending"] = is_pending(appid, KIND_LAUNCH)
         if not report["launch_set"]:
             clear_pending(appid, KIND_LAUNCH)   # gone again (Steam reverted us)
             report["launch_pending"] = False
-            merged = with_player_wrapper(configured, wrapper)
-            report["notes"].append(
-                "Steam launch options are currently "
-                + (f"{configured!r}" if configured else "(none)")
-                + " — games that don't auto-start the emulated Player need "
-                  f"{wrap} there")
+            stale = bool(configured_wrapper and wrapper_state is False)
+            if stale:
+                merged = replace_player_wrapper(configured, configured_wrapper, wrapper)
+                problem = ("the configured wrapper "
+                           f"{configured_wrapper!r} is an old copy (it still uses "
+                           "the delayed single-file Player stub)")
+            else:
+                merged = with_player_wrapper(configured, wrapper)
+                problem = (
+                    "Steam launch options are currently "
+                    + (f"{configured!r}" if configured else "(none)")
+                    + " — games that don't auto-start the emulated Player need "
+                      f"{wrap} there")
+            report["notes"].append(problem)
             if merged:
                 def _wrap(appid=appid, value=merged):
                     set_steam_launch_options(appid, value)
                     if steam_running():
                         mark_pending(appid, KIND_LAUNCH)
-                todo.append((f"add {wrap} to the game's Steam launch options "
-                             "(the Player stub isn't running without it)", _wrap))
+                todo.append((("replace the old Player wrapper with " if stale
+                              else f"add {wrap} to the game's Steam launch options")
+                             + " (the Player stub isn't running correctly without it)",
+                             _wrap))
                 if steam_running():
                     report["notes"].append(
                         "Steam is running and rewrites this file when it exits — "
                         "close Steam before applying, or the launch option can "
                         "be reverted")
             else:
-                todo.append((f"add this to the game's Steam launch options: "
-                             f"{report['launch']}", None))
+                todo.append((f"put this wrapper in the game's Steam launch "
+                             f"options: {wrapper} %command%", None))
         elif report["launch_pending"]:
             # we wrote it earlier: only trust it once Steam can't rewrite the
             # file, or we'd report ready on a change Steam is about to drop
@@ -422,11 +695,13 @@ def doctor(token, fix):
     print(f"game: {report['name']} (appid {report['appid']})\n      {report['dir']}\n")
     if report["kind"] == "mod":
         print(f"[ok] bhaptics mod detected: {', '.join(report['detected'])}")
+    elif report.get("verified"):
+        print("[ok] bHaptics support verified")
     else:
         print("[--] the game ships the bHaptics SDK — that alone doesn't prove "
               "it drives the vest")
     for note in report["notes"]:
-        print(f"[--] {note}")
+        print(("[ok] " if note.startswith("verified") else "[--] ") + note)
 
     fixed = 0
     if not todo:
@@ -745,6 +1020,11 @@ def main():
     sub.add_parser("sources", help="list audio sources")
     p = sub.add_parser("proton", help="prep a Proton prefix for SDK2 game mods")
     p.add_argument("appid", help="Steam appid (or path to a Wine prefix)")
+    p = sub.add_parser("cert", help="show or renew the SDK2 TLS certificate")
+    p.add_argument("--renew", action="store_true",
+                   help="delete the certificate/key; the daemon regenerates them on restart")
+    p.add_argument("--restart", action="store_true",
+                   help="restart the user daemon after renewing")
     p = sub.add_parser("doctor", help="diagnose (and --fix) a game's bhaptics mod setup")
     p.add_argument("game", nargs="?", help="Steam appid, name fragment, or game path")
     p.add_argument("--all", action="store_true", help="scan every installed Steam game")
@@ -776,33 +1056,32 @@ def main():
                 os.execv(str(script), [str(script), args.appid])
         sys.exit("vestctl: proton-sdk2-setup.sh not found")
 
+    if args.cmd == "cert":
+        state = sdk2_state_dir()
+        cert, key = state / "sdk2_cert.pem", state / "sdk2_key.pem"
+        if args.renew:
+            removed = []
+            for path in (cert, key):
+                if path.exists():
+                    path.unlink()
+                    removed.append(path.name)
+            print("removed " + (", ".join(removed) or "nothing")
+                  + " — the daemon regenerates the cert on restart")
+            if args.restart:
+                subprocess.run(["systemctl", "--user", "restart",
+                                "bhaptics-daemon"], check=False)
+            else:
+                print("  systemctl --user restart bhaptics-daemon")
+        else:
+            print(f"cert: {cert}")
+            print(cert_text(cert))
+        return
+
     async def run():
         if args.cmd == "status":
             _, st = await rpc([])
-            vest = "connected" if st.get("ConnectedDeviceCount") else "NOT FOUND"
-            if not st.get("ConnectedDeviceCount") and st.get("VestIdle"):
-                vest = "asleep (vestctl wake, or switch the vest off and on)"
-            bat = f" battery {st['Battery']}%" if st.get("Battery") is not None else ""
-            audio = "on" if st.get("AudioMode") else "off"
-            if st.get("AudioSuppressed"):
-                audio += " (paused: game active)"
-            auto = "on" if st.get("AudioAuto") else "off"
-            if st.get("AutoProfileApp"):
-                auto += f" (active: {st['AutoProfileApp']})"
-            pad = "on" if st.get("PadMirror") else "off"
-            if st.get("PadDevices"):
-                pad += f" ({', '.join(st['PadDevices'])})"
-            print(f"vest: {vest}{bat}")
-            src = st.get("AudioSource", "?")
-            if src == "auto":
-                src = "games-only (auto)"
-            print(f"audio: {audio}  source: {src}  preset: {st['ActivePreset'] or '-'}")
-            print(f"auto-preset: {auto}  pad-mirror: {pad}")
-            if st.get("LearnedApps"):
-                print(f"learned apps: {', '.join(st['LearnedApps'])}")
-            print(f"games: {', '.join(st['GameClients']) or '-'}")
-            print(f"effects: {', '.join(st.get('Effects', [])) or '-'}")
-            print(f"presets: {', '.join(st.get('Presets', [])) or '-'}")
+            for line in format_status(st):
+                print(line)
         elif args.cmd == "pulse":
             dots = [{"Index": i, "Intensity": args.intensity} for i in range(20)]
             frames = []

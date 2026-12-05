@@ -86,6 +86,60 @@ class RelayHostTest(IsolatedTestCase):
         self.assertIn("RelayHostError", msg)
         self.assertIn("RelayHostDevices", msg)
         self.assertIn("RelayHostBattery", msg)
+        self.assertIn("RelayHostGames", msg)
+
+    def test_status_ships_a_count_not_the_full_sdk2_list(self):
+        st = pd.PlayerState(FakeVest())
+        st.sdk2_events = {"death": {}, "hit": {}}
+        msg = json.loads(st.status_message())
+        self.assertEqual(msg["Sdk2EventCount"], 2)
+        self.assertNotIn("Sdk2Events", msg)
+        msg = json.loads(st.status_message(include_events=True))
+        self.assertEqual(msg["Sdk2Events"], ["death", "hit"])
+
+    def test_relay_session_status_and_silent_flag(self):
+        st = pd.PlayerState(FakeVest())
+        sess = pd.RelaySession("wss", "/v3/feedback/?workspace_id=x&api_key=secret",
+                               "Dungeons of Eternity")
+        self.assertNotIn("secret", sess.path)
+        sess.started -= pd.SILENT_CLIENT_SECS + 1
+        sess.msgs = 1
+        st.relay_sessions[object()] = sess
+        msg = json.loads(st.status_message())
+        game = msg["RelayHostGames"][0]
+        self.assertEqual(game["Label"], "Dungeons of Eternity")
+        self.assertEqual(game["Messages"], 1)
+        self.assertTrue(game["Silent"])
+        self.assertNotIn("secret", json.dumps(msg))
+
+    def test_silent_proxy_warns_once(self):
+        st = pd.PlayerState(FakeVest())
+        sess = pd.RelaySession("wss", "/v3/feedback", "Dungeons of Eternity")
+        stats = {"msgs": 1, "plays": 0, "types": {"SdkPing": 1}}
+        with mock.patch.object(pd.log, "warning") as warning:
+            st._log_proxy_summary("wss", 60, stats, sess)
+            self.assertEqual(warning.call_count, 1)
+            sess.warned = True
+            st._log_proxy_summary("wss", 60, stats, sess)
+            self.assertEqual(warning.call_count, 1)
+
+    def test_note_game_haptics_persists_once(self):
+        st = pd.PlayerState(FakeVest())
+        st.note_game_haptics("Dungeons of Eternity", appid="3189340", source="sdk2")
+        activity = pd.load_game_activity()
+        rec = activity[pd._norm_game("Dungeons of Eternity")]
+        self.assertEqual(rec["name"], "Dungeons of Eternity")
+        self.assertEqual(rec["appid"], "3189340")
+        self.assertEqual(rec["haptics"], 1)
+        self.assertIn("last_haptics", rec)
+
+    def test_sdk2_workspace_label_reads_the_auth_cache(self):
+        pd.SDK2_CACHE.mkdir(parents=True, exist_ok=True)
+        (pd.SDK2_CACHE / "auth-h5bHd3YFnerGYLPx2rGv.json").write_text(json.dumps({
+            "message": {"name": "Dungeons of Eternity"}}))
+        self.assertEqual(pd.sdk2_workspace_label("h5bHd3YFnerGYLPx2rGv"),
+                         "Dungeons of Eternity")
+        self.assertEqual(pd.sdk2_workspace_label("nope"), "SDK2: nope")
 
     def test_host_mode_releases_the_local_vest_link(self):
         vest = FakeVest()

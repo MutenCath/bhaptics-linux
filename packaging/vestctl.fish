@@ -15,6 +15,7 @@ complete -c vestctl -n __fish_use_subcommand -a play -d "list or play .tact patt
 complete -c vestctl -n __fish_use_subcommand -a import -d "import .tact / haptic manifests"
 complete -c vestctl -n __fish_use_subcommand -a sources -d "list audio sources"
 complete -c vestctl -n __fish_use_subcommand -a proton -d "prep a Proton prefix for SDK2 mods"
+complete -c vestctl -n __fish_use_subcommand -a cert -d "show or renew the SDK2 TLS certificate"
 complete -c vestctl -n __fish_use_subcommand -a doctor -d "diagnose a game's mod setup"
 complete -c vestctl -n "__fish_seen_subcommand_from audio auto pad" -a "on off"
 complete -c vestctl -n "__fish_seen_subcommand_from game" -a "on off toggle"
@@ -23,3 +24,5 @@ complete -c vestctl -n "__fish_seen_subcommand_from feel" -l floor -x -a "0 1 2 
 complete -c vestctl -n "__fish_seen_subcommand_from feel" -l smooth -x -a "on off" -d "finer intensity steps"
 complete -c vestctl -n "__fish_seen_subcommand_from feel" -l punch -x -a "on off" -d "kick when a motor starts"
 complete -c vestctl -n "__fish_seen_subcommand_from feel" -l test -d "play the feel test"
+complete -c vestctl -n "__fish_seen_subcommand_from cert" -l renew -d "delete the cert; regenerate on daemon restart"
+complete -c vestctl -n "__fish_seen_subcommand_from cert" -l restart -d "restart the user daemon after renewing"

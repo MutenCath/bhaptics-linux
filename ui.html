@@ -548,6 +548,7 @@
           unless their device list has one (turn this on when the vest is on another device and
           the game still says it can't find it)</label>
         <div class="statustext" style="color:var(--bad); margin-top:6px" id="rperr"></div>
+        <div class="statustext" style="color:var(--dim); margin-top:2px" id="rpgames"></div>
       </div>
     </div>
   </div>
@@ -735,6 +736,17 @@ function connect() {
     }
     document.getElementById("rperr").textContent = rperr || rpnote;
     document.getElementById("rperr").style.color = rperr ? "var(--bad)" : "var(--dim)";
+    const rgames = msg.RelayHostGames || [];
+    const silent = rgames.filter(g => g.Haptics === 0
+        && g.Active !== false && (g.Seconds || 0) >= 30);
+    document.getElementById("rpgames").textContent = rgames.length
+      ? rgames.map(g => `${g.Label || "relay client"}: ${g.Messages || 0} msg, `
+          + `${g.Haptics || 0} haptics`
+          + (g.Haptics === 0 && g.Active !== false && (g.Seconds || 0) >= 30
+             ? " — silent, run doctor" : "")).join(" · ")
+      : "";
+    document.getElementById("rpgames").style.color =
+      silent.length ? "var(--bad)" : "var(--dim)";
     document.getElementById("padinfo").textContent =
       (msg.PadDevices || []).length ? "🎮 " + msg.PadDevices.join(", ") : "";
     document.getElementById("autoinfo").textContent =
@@ -777,6 +789,10 @@ function connect() {
     if ("Presets" in msg) fillPresets(msg.Presets, msg.ActivePreset);
     if ("Effects" in msg) fillEffects(msg.Effects);
     if ("Patterns" in msg) fillSelect("patsel", msg.Patterns, "— none imported —");
+    if ("Sdk2EventCount" in msg && msg.Sdk2EventCount !== lastSdk2Count) {
+      lastSdk2Count = msg.Sdk2EventCount;
+      send({WantSdk2Events: true});
+    }
     if ("Sdk2Events" in msg) fillSelect("evsel", msg.Sdk2Events, "— none learned —");
     if ("MissingKeys" in msg)
       document.getElementById("misskeys").textContent = msg.MissingKeys.length
@@ -950,6 +966,7 @@ function paint(id, v) {
 }
 let refreshAudioUI = false;
 let lastAudioSig = null;
+let lastSdk2Count = -1;
 function applyPreset() {
   const n = document.getElementById("preset").value;
   if (n) { refreshAudioUI = true; send({ApplyPreset: n}); }
