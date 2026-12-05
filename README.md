@@ -217,11 +217,13 @@ keeps reporting it instead of claiming the game is ready. Background:
 `bhaptics_library.dll` refuses to connect unless it believes the Windows
 Player is installed and running. The SDK2 checks are literal: the registry
 value for `bhaptics-app\shell\open\command` must contain the case-sensitive
-text `bHapticsPlayer`, and a process must be named `BhapticsPlayer.exe`. The
-doctor therefore mirrors the real Player's
+text `bHapticsPlayer`, and a process must be named `BhapticsPlayer.exe`. Under
+Wine that class must live in **HKLM** (`system.reg`): Wine's
+`HKEY_CLASSES_ROOT` view does not see the `HKCU\Software\Classes` copy, so the
+doctor writes both hives. It also mirrors the real Player's
 `C:\bHapticsPlayer\BhapticsPlayer.exe` layout, and `proton-wrap.sh` starts that
 stub *before* the game (the game checks within the first couple of seconds).
-`vestctl doctor <game> --fix` also migrates older prefixes that only had the
+`vestctl doctor <game> --fix` migrates older prefixes that only had the
 single-file `C:\BhapticsPlayer.exe` stub, which SDK2 titles such as Dungeons of
 Eternity reject. Nothing here injects into game processes; doctor only places
 mod files and writes prefix registry keys — and it refuses to touch any game

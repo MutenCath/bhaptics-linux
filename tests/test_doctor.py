@@ -245,6 +245,12 @@ class PrefixMigrationTest(unittest.TestCase):
         (pfx / "drive_c" / "windows" / "system32").mkdir(parents=True)
         (pfx / "drive_c" / "windows" / "system32" / "cmd.exe").write_bytes(b"MZ")
         (pfx / "drive_c" / "BhapticsPlayer.exe").write_bytes(b"MZ")
+        (pfx / "system.reg").write_text(
+            "WINE REGISTRY Version 2\n"
+            "\n"
+            r"[Software\\Microsoft\\Internet Explorer\\Main] 1" "\n"
+            '"Search Page"="https://example.com"\n'
+        )
         (pfx / "user.reg").write_text(
             "WINE REGISTRY Version 2\n"
             "\n"
@@ -285,10 +291,13 @@ class PrefixMigrationTest(unittest.TestCase):
         self.assertTrue(
             (pfx / "drive_c" / "bHapticsPlayer" / "BhapticsPlayer.exe").is_file())
         txt = (pfx / "user.reg").read_text()
+        sys_txt = (pfx / "system.reg").read_text()
         old = r'@="\"C:\\\\BhapticsPlayer.exe\" \"%1\""'
         new = r'@="\"C:\\bHapticsPlayer\\BhapticsPlayer.exe\" \"%1\""'
         self.assertNotIn(old, txt)
         self.assertIn(new, txt)
+        self.assertIn("bHapticsPlayer", sys_txt)
+        self.assertIn(new, sys_txt)
         _, todo = self.diagnose(root)
         self.assertFalse(any("Wine prefix" in d for d, _ in todo))
 
@@ -299,8 +308,10 @@ class PrefixMigrationTest(unittest.TestCase):
         for _ in range(2):
             subprocess.run([str(script), str(pfx)], check=True, capture_output=True)
         txt = (pfx / "user.reg").read_text()
+        sys_txt = (pfx / "system.reg").read_text()
         header = r"[Software\\Classes\\bhaptics-app\\shell\\open\\command]"
         self.assertEqual(txt.count(header), 1)
+        self.assertEqual(sys_txt.count(header), 1)
         self.assertTrue(vst.player_prefix_ready(pfx))
 
 

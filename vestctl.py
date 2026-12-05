@@ -208,7 +208,12 @@ def player_prefix_ready(pfx, reg_txt=None):
     if not stub.is_file():
         return False
     if reg_txt is None:
-        reg = pfx / "user.reg"
+        # The SDK opens HKEY_CLASSES_ROOT. Wine's HKCR sees HKLM\Software\
+        # Classes (system.reg) but not HKCU (user.reg), so system.reg is the
+        # one that matters under Proton.
+        reg = pfx / "system.reg"
+        if not reg.is_file():
+            reg = pfx / "user.reg"
         if not reg.is_file():
             return False
         reg_txt = reg.read_text(errors="ignore")
@@ -569,7 +574,7 @@ def diagnose(token):
         pass  # no prefix, nothing to prep
     elif reg.exists():
         reg_txt = reg.read_text(errors="ignore")
-        if not player_prefix_ready(pfx, reg_txt):
+        if not player_prefix_ready(pfx):
             def _prefix():
                 done = subprocess.run(
                     [str(tools / "proton-sdk2-setup.sh"), str(pfx)],

@@ -141,6 +141,16 @@ class RelayHostTest(IsolatedTestCase):
                          "Dungeons of Eternity")
         self.assertEqual(pd.sdk2_workspace_label("nope"), "SDK2: nope")
 
+    def test_sdk2_workspace_label_is_cached_for_the_hot_path(self):
+        pd.SDK2_CACHE.mkdir(parents=True, exist_ok=True)
+        path = pd.SDK2_CACHE / "auth-h5bHd3YFnerGYLPx2rGv.json"
+        path.write_text(json.dumps({"message": {"name": "Dungeons of Eternity"}}))
+        self.assertEqual(pd.sdk2_workspace_label("h5bHd3YFnerGYLPx2rGv"),
+                         "Dungeons of Eternity")
+        path.unlink()
+        self.assertEqual(pd.sdk2_workspace_label("h5bHd3YFnerGYLPx2rGv"),
+                         "Dungeons of Eternity")
+
     def test_host_mode_releases_the_local_vest_link(self):
         vest = FakeVest()
         st = pd.PlayerState(vest)

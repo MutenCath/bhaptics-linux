@@ -1793,23 +1793,39 @@ def dedupe_sdk2_cache():
         log.info("sdk2 cache: removed %d duplicate dumps", removed)
 
 
+_WORKSPACE_LABELS = {}
+
+
 def sdk2_workspace_label(workspace_id):
-    """Best-effort display name for an SDK2 workspace (Dungeons of Eternity…)."""
-    if not workspace_id:
+    """Best-effort display name for an SDK2 workspace (Dungeons of Eternity…).
+
+    Cached: the auth cache is hundreds of kilobytes, and this is called from
+    the per-haptic path. Reading it on every SdkPlay would stutter the game.
+    """
+    wid = str(workspace_id or "")
+    if not wid:
         return "SDK2: unknown"
+    key = (wid, str(SDK2_CACHE))
+    cached = _WORKSPACE_LABELS.get(key)
+    if cached:
+        return cached
     for prefix in ("auth", "cloud"):
-        path = SDK2_CACHE / f"{prefix}-{workspace_id}.json"
+        path = SDK2_CACHE / f"{prefix}-{wid}.json"
         try:
             data = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
         msg = data.get("message", data) if isinstance(data, dict) else data
         if isinstance(msg, dict) and msg.get("name"):
-            return str(msg["name"])
+            name = str(msg["name"])
+            if len(_WORKSPACE_LABELS) > 64:
+                _WORKSPACE_LABELS.clear()
+            _WORKSPACE_LABELS[key] = name
+            return name
         if isinstance(msg, dict) and isinstance(msg.get("events"), list):
             # cloud dumps don't always carry the workspace name
             break
-    return f"SDK2: {workspace_id}"
+    return f"SDK2: {wid}"
 
 
 class RelaySession:
@@ -1973,6 +1989,7 @@ class PlayerState:
         _dict_cap(self.sdk2_events, MAX_PATTERNS)
         if workspace_id:
             self.sdk2_ws_events.setdefault(workspace_id, {}).update(events)
+            _WORKSPACE_LABELS.pop((str(workspace_id), str(SDK2_CACHE)), None)
 
     def sdk2_event(self, name, workspace_id=""):
         """Project for an SDK2 event: user imports win, then the calling

@@ -6,6 +6,8 @@
 #
 #   isPlayerInstalled()  reads HKEY_CLASSES_ROOT\bhaptics-app\shell\open\command
 #                        and looks for the case-sensitive text "bHapticsPlayer"
+#                        (Wine's HKCR reads HKLM\Software\Classes, i.e.
+#                        system.reg, not the HKCU copy — write both hives)
 #   isPlayerRunning()    looks for a process named "BhapticsPlayer.exe"
 #
 # The real Player lives at C:\bHapticsPlayer\BhapticsPlayer.exe, so mirror that
@@ -56,18 +58,22 @@ else
 fi
 
 # --- registry -------------------------------------------------------------
-# Rewrite the command value even when the class already exists: prefixes made
-# by older versions of this script point at C:\BhapticsPlayer.exe, which the
-# SDK2 installed check rejects because the casing is wrong.
-backup="$pfx/user.reg.bhaptics-bak"
-[ -f "$backup" ] || cp "$pfx/user.reg" "$backup"
-
+# The SDK's isPlayerInstalled() opens HKEY_CLASSES_ROOT. Wine's HKCR sees
+# HKLM\Software\Classes (system.reg) but not the HKCU\Software\Classes entry
+# (user.reg), so both hives must carry the command for SDK2 titles under
+# Proton. Rewrite it even when the class exists: older versions of this script
+# used the wrong case and only wrote HKCU.
 if pgrep -f '[w]ineserver' >/dev/null 2>&1; then
   echo "note: a Wine/Proton process is running; close the game so Wine does not" \
        "overwrite this registry change when it saves" >&2
 fi
 
-python3 - "$pfx/user.reg" <<'PY'
+for reg in "$pfx/system.reg" "$pfx/user.reg"; do
+  [ -f "$reg" ] || continue
+  backup="$reg.bhaptics-bak"
+  [ -f "$backup" ] || cp "$reg" "$backup"
+
+  python3 - "$reg" <<'PY'
 import re
 import sys
 import time
@@ -112,8 +118,10 @@ else:
 
 with open(reg, "w", encoding="utf-8", errors="surrogateescape") as f:
     f.write(text)
-print("registry: bhaptics-app command -> C:\\bHapticsPlayer\\BhapticsPlayer.exe")
+print("registry: bhaptics-app command -> C:\\bHapticsPlayer\\BhapticsPlayer.exe"
+      f" ({reg.rsplit('/', 1)[-1]})")
 PY
+done
 
 echo
 echo "Done. In Steam, set the game's launch options to:"

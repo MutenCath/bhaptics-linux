@@ -22,7 +22,14 @@ done
 
 stub_pid=""
 if [ -n "$proton" ]; then
-  log "starting the Player stub before the game via ${proton##*/}"
+  # Steam normally sets STEAM_COMPAT_DATA_PATH for the game; use it for the
+  # stub too. If it is missing, fall back to the appid's compatdata path.
+  if [ -z "${STEAM_COMPAT_DATA_PATH:-}" ] \
+      && [ -n "${SteamAppId:-}" ] && [ -n "${STEAM_COMPAT_CLIENT_INSTALL_PATH:-}" ]; then
+    export STEAM_COMPAT_DATA_PATH="$STEAM_COMPAT_CLIENT_INSTALL_PATH/steamapps/compatdata/$SteamAppId"
+  fi
+  log "starting the Player stub before the game via ${proton##*/}" \
+      "(prefix ${STEAM_COMPAT_DATA_PATH:-unset}, app ${SteamAppId:-?})"
   (
     if "$proton" run 'C:\bHapticsPlayer\BhapticsPlayer.exe' /k rem >/dev/null 2>&1; then
       log "Player stub exited cleanly"
